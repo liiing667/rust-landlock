@@ -495,6 +495,74 @@ fn ruleset_as_mut() {
     let _ = ruleset_created.as_mut();
 }
 
+#[test]
+fn rejected_handle_access_does_not_widen_read_only_policy() {
+    let mut ruleset = Ruleset::from(ABI::V1);
+    {
+        let ruleset_ref: &mut Ruleset = &mut ruleset;
+        (&mut *ruleset_ref)
+            .handle_access(AccessFs::ReadFile)
+            .unwrap();
+
+        // WriteFile is supported by ABI v1 but ResolveUnix is not, so a
+        // HardRequirement request mixing both is rejected as a whole.  The
+        // supported WriteFile bit must not be recorded either: otherwise a
+        // caller that recovers from this error would turn a read-only policy
+        // into one that also handles (and can therefore allow) writes.
+        assert!(matches!(
+            (&mut *ruleset_ref)
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(AccessFs::WriteFile | AccessFs::ResolveUnix),
+            Err(RulesetError::HandleAccesses(HandleAccessesError::Fs(
+                HandleAccessError::Compat(CompatError::Access(
+                    AccessError::PartiallyCompatible { .. }
+                ))
+            )))
+        ));
+    }
+    assert_eq!(ruleset.fs.access, AccessFs::ReadFile);
+
+    let created = ruleset
+        .set_compatibility(CompatLevel::BestEffort)
+        .create()
+        .unwrap();
+    // The created ruleset keeps the original read-only boundary, so a write
+    // rule is still rejected instead of silently widening the policy.
+    assert_eq!(created.fs.access, AccessFs::ReadFile);
+    assert!(matches!(
+        created
+            .add_rule(PathBeneath::new(
+                PathFd::new("/").unwrap(),
+                AccessFs::WriteFile
+            ))
+            .unwrap_err(),
+        RulesetError::AddRules(AddRulesError::Fs(AddRuleError::UnhandledAccess { .. }))
+    ));
+}
+
+#[test]
+fn rejected_quiet_access_does_not_widen_audit_masks() {
+    let mut ruleset = Ruleset::from(ABI::V10);
+    {
+        let ruleset_ref: &mut Ruleset = &mut ruleset;
+        (&mut *ruleset_ref)
+            .handle_access(AccessFs::ReadFile)
+            .unwrap();
+
+        // Unknown bits are rejected before being recorded, so recovering from
+        // this error cannot leave audit-quiet bits that were never requested
+        // by a valid policy.
+        let unknown = unsafe { BitFlags::<AccessFs>::from_bits_unchecked(1 << 63) };
+        assert!(matches!(
+            (&mut *ruleset_ref).quiet_access(unknown),
+            Err(RulesetError::HandleAccesses(HandleAccessesError::Fs(
+                HandleAccessError::Compat(CompatError::Access(AccessError::Unknown { .. }))
+            )))
+        ));
+    }
+    assert!(ruleset.fs.quiet.is_empty());
+}
+
 pub trait RulesetAttr: Sized + AsMut<Ruleset> + Compatible {
     /// Attempts to add a set of access rights that will be supported by this ruleset.
     /// By default, all actions requiring these access rights will be denied.
