@@ -5,9 +5,9 @@
 
 use anyhow::{anyhow, bail, Context};
 use landlock::{
-    path_beneath_rules, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible,
-    LandlockStatus, NetPort, PathBeneath, PathFd, Rule, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetStatus, Scope, ABI,
+    close_inherited_fds, path_beneath_rules, Access, AccessFs, AccessNet, BitFlags, CompatLevel,
+    Compatible, LandlockStatus, NetPort, PathBeneath, PathFd, Rule, Ruleset, RulesetAttr,
+    RulesetCreatedAttr, RulesetStatus, Scope, ABI,
 };
 use std::env;
 use std::ffi::OsStr;
@@ -155,6 +155,9 @@ fn main() -> anyhow::Result<()> {
             "usage: {ENV_FS_RO_NAME}=\"...\" {ENV_FS_RW_NAME}=\"...\" [other environment variables] {program_name} <cmd> [args]...\n"
         );
         eprintln!("Execute the given command in a restricted environment.");
+        eprintln!(
+            "File descriptors other than stdin, stdout, and stderr are not inherited by the command."
+        );
         eprintln!("Multi-valued settings (lists of ports, paths, scopes) are colon-delimited.\n");
         eprintln!("Mandatory settings:");
         eprintln!("* {ENV_FS_RO_NAME}: paths allowed to be used in a read-only way");
@@ -371,6 +374,17 @@ fn main() -> anyhow::Result<()> {
     if status.ruleset == RulesetStatus::NotEnforced {
         bail!("The ruleset cannot be enforced at all");
     }
+
+    // Landlock only restricts path-based accesses performed after this point.
+    // A descriptor opened before the sandbox (for instance a host
+    // configuration file inherited from the caller) would otherwise be
+    // inherited by the executed command and its children, which could read
+    // that file even though the path is denied by the ruleset.  Mark every
+    // such descriptor close-on-exec so that the command, including any helper
+    // it starts later, sees the isolation described by `status`.
+    close_inherited_fds().context(
+        "failed to prevent the sandboxed command from inheriting pre-existing file descriptors",
+    )?;
 
     eprintln!("Executing the sandboxed command...");
     Err(Command::new(cmd_name)

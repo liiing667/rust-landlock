@@ -35,6 +35,12 @@
 //! that will be addressed with future kernel releases
 //! (e.g., arbitrary mounts are always denied).
 //!
+//! In particular, Landlock does not revoke file descriptors opened before a
+//! ruleset is enforced, and operations performed directly on such descriptors
+//! are not restricted.  Call
+//! [`close_inherited_fds()`](crate::close_inherited_fds()) before executing a
+//! program that must not inherit pre-existing handles.
+//!
 //! # Compatibility
 //!
 //! Types defined in this crate are designed to enable the strictest Landlock configuration
@@ -108,7 +114,7 @@ pub use errors::{
     RulesetError, ScopeError, SyscallFlagError,
 };
 pub use flags::{RestrictSelfFlag, SyscallFlag};
-pub use fs::{path_beneath_rules, AccessFs, PathBeneath, PathFd};
+pub use fs::{close_inherited_fds, path_beneath_rules, AccessFs, PathBeneath, PathFd};
 pub use net::{AccessNet, NetPort};
 pub use restrict_self::{RestrictSelf, RestrictSelfAttr, RestrictSelfStatus};
 pub use ruleset::{

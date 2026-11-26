@@ -1,5 +1,25 @@
 # Landlock changelog
 
+## Unreleased
+
+### New API
+
+- Added [`close_inherited_fds()`](https://landlock.io/rust-landlock/landlock/fn.close_inherited_fds.html)
+  to mark every descriptor above stderr close-on-exec.  Landlock cannot revoke
+  handles opened before a ruleset is enforced, so a sandboxed program started
+  with `execve(2)` could otherwise read data (e.g., a host configuration file)
+  through an inherited handle even though the path is denied.
+
+### Bug fixes
+
+- [`PathFd`](https://landlock.io/rust-landlock/landlock/struct.PathFd.html)
+  now verifies that the opened descriptor really has `O_PATH` and
+  `O_CLOEXEC`, and refuses to return a readable or inheritable handle if the
+  platform silently drops either flag.
+- The sandboxer example marks inherited descriptors close-on-exec before
+  executing the sandboxed command, so its status and the effective isolation
+  of the command, including helpers it starts later, agree.
+
 ## [v0.4.8](https://github.com/landlock-lsm/rust-landlock/releases/tag/v0.4.8)
 
 ### New API

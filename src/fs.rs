@@ -10,10 +10,10 @@ use crate::{
 };
 use enumflags2::{bitflags, make_bitflags, BitFlags};
 use std::ffi::CString;
-use std::io::{Error, ErrorKind};
+use std::io::{self, Error, ErrorKind};
 use std::mem::zeroed;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 #[cfg(test)]
@@ -642,6 +642,14 @@ fn path_beneath_check_consistency() {
 /// Indeed, using other [`AsFd`] implementations such as [`File`] brings more complexity
 /// and may lead to unexpected errors (e.g., denied access).
 ///
+/// The returned descriptor is opened with `O_PATH` and `O_CLOEXEC`:
+/// it cannot be used to read the file content (Landlock only restricts
+/// path-based accesses, so a readable handle opened before the sandbox would
+/// remain usable), and it is closed if the process executes another program.
+/// Both properties are verified when the descriptor is created so that a
+/// platform that silently drops one of these flags cannot turn this helper
+/// into an unisolated readable handle.
+///
 /// [`File`]: std::fs::File
 ///
 /// # Example
@@ -682,7 +690,42 @@ impl PathFd {
                 }
             };
             // SAFETY: fd is valid, newly opened, and uniquely owned.
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+
+            // Some C libraries (e.g., musl with the former OpenOptions-based
+            // implementation) mask O_PATH out of custom_flags before calling
+            // open(2).  In that case the descriptor is O_RDONLY and could be
+            // used to read a file that Landlock later denies by path.  Fail
+            // closed instead of returning such a handle.
+            // SAFETY: F_GETFL only reads the descriptor status flags.
+            let status_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            if status_flags < 0 {
+                return Err(Error::last_os_error());
+            }
+            if status_flags & libc::O_PATH == 0 {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "O_PATH is not supported by the running system",
+                ));
+            }
+
+            // Make sure the handle cannot leak into a program started with
+            // execve(2), even if the C library ignored O_CLOEXEC.
+            // SAFETY: F_GETFD only reads the descriptor flags.
+            let fd_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            if fd_flags < 0 {
+                return Err(Error::last_os_error());
+            }
+            if fd_flags & libc::FD_CLOEXEC == 0 {
+                // SAFETY: F_SETFD only updates the descriptor flags.
+                if unsafe {
+                    libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, fd_flags | libc::FD_CLOEXEC)
+                } < 0
+                {
+                    return Err(Error::last_os_error());
+                }
+            }
+            Ok(fd)
         };
         Ok(PathFd {
             fd: open().map_err(|e| PathFdError::OpenCall {
@@ -707,11 +750,20 @@ fn path_fd() {
     PathBeneath::new(PathFd::new("/").unwrap(), AccessFs::Execute);
     PathBeneath::new(File::open("/").unwrap(), AccessFs::Execute);
 
+    let path_fd = PathFd::new("/etc/passwd").unwrap();
+    let raw_fd = path_fd.as_fd().as_raw_fd();
+    // SAFETY: fcntl() only reads descriptor flags.
+    let status_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    assert!(status_flags >= 0);
+    assert_ne!(status_flags & libc::O_PATH, 0);
+    // SAFETY: idem.
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    assert!(fd_flags >= 0);
+    assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+
     let mut buffer = [0; 1];
     // Checks that PathFd really returns an FD opened with O_PATH (Bad file descriptor error).
-    let error = File::from(PathFd::new("/etc/passwd").unwrap().fd)
-        .read(&mut buffer)
-        .unwrap_err();
+    let error = File::from(path_fd.fd).read(&mut buffer).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EBADF));
 }
 
@@ -793,4 +845,212 @@ fn path_beneath_rules_iter() {
             AccessFs::Execute,
         ))
         .unwrap();
+}
+
+/// First file descriptor that is not part of the standard streams.
+const FIRST_INHERITED_FD: RawFd = 3;
+
+/// Marks every file descriptor above stderr as close-on-exec.
+///
+/// Landlock only restricts accesses performed through the filesystem after a
+/// ruleset is enforced.  It cannot revoke a file descriptor that was opened
+/// before [`restrict_self()`](crate::RulesetCreated::restrict_self()):
+/// `read(2)`, `write(2)`, and similar operations on such a descriptor keep
+/// working even though the path is not allowed anymore.
+///
+/// A process that `execve(2)`s another program passes all of its
+/// non-close-on-exec descriptors to the new program.  An inherited handle can
+/// therefore let a helper process read data (e.g., a host configuration file)
+/// that the ruleset denies by path, while the enforcement status still reports
+/// that path accesses are restricted.  Call this function before executing a
+/// program that must only see the handles it explicitly needs.
+///
+/// Standard input, standard output, and standard error are left unchanged.
+/// The [`PathFd`] descriptors managed by this crate are already close-on-exec;
+/// this function protects descriptors owned by the caller and inherited from
+/// its parent.
+///
+/// The operation uses `close_range(2)` with `CLOSE_RANGE_CLOEXEC` when
+/// available, and falls back to marking each descriptor found in
+/// `/proc/self/fd` (or, if procfs is not mounted, each descriptor below
+/// `RLIMIT_NOFILE`).  Like any descriptor-wide operation, the fallback should
+/// be called while no other thread concurrently opens file descriptors.
+///
+/// # Errors
+///
+/// Returns an error if the descriptors cannot be enumerated or if a
+/// descriptor cannot be marked close-on-exec.  Descriptors that disappear
+/// concurrently (e.g., because another thread closes them) are ignored.
+///
+/// # Example
+///
+/// ```no_run
+/// use landlock::close_inherited_fds;
+/// use std::os::unix::process::CommandExt;
+/// use std::process::Command;
+///
+/// fn run_sandboxed() -> std::io::Result<()> {
+///     // ... build and enforce the ruleset ...
+///     close_inherited_fds()?;
+///     let _ = Command::new("/bin/sh").arg("-c").arg("true").exec();
+///     Ok(())
+/// }
+/// ```
+pub fn close_inherited_fds() -> io::Result<()> {
+    // close_range(2) atomically covers the whole descriptor table.  The
+    // CLOSE_RANGE_CLOEXEC flag requires Linux 5.11; kernels without
+    // close_range(2) return ENOSYS and kernels predating the flag return
+    // EINVAL.  In both cases fall back to an explicit scan.
+    if close_range_cloexec()? {
+        return Ok(());
+    }
+    mark_proc_fds_cloexec()
+}
+
+/// Returns `true` when `close_range(2)` handled every descriptor, and `false`
+/// when the syscall or the flag is unavailable.
+fn close_range_cloexec() -> io::Result<bool> {
+    // SAFETY: close_range() only inspects the descriptor table of the calling
+    // process and takes plain integer arguments.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            FIRST_INHERITED_FD as libc::c_long,
+            u32::MAX as libc::c_long,
+            libc::CLOSE_RANGE_CLOEXEC as libc::c_long,
+        )
+    };
+    if ret == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // close_range(2) not implemented, or CLOSE_RANGE_CLOEXEC not
+        // supported by this kernel.
+        Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+fn mark_proc_fds_cloexec() -> io::Result<()> {
+    let dir = match std::fs::read_dir("/proc/self/fd") {
+        Ok(dir) => dir,
+        Err(error) => return mark_rlimit_fds_cloexec(error),
+    };
+    for entry in dir {
+        let entry = entry?;
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<RawFd>().ok())
+        else {
+            continue;
+        };
+        if fd < FIRST_INHERITED_FD {
+            continue;
+        }
+        match set_cloexec(fd) {
+            Ok(()) => {}
+            // The descriptor may have been closed concurrently.
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Fallback for environments without procfs: scan the descriptor limit.
+fn mark_rlimit_fds_cloexec(read_dir_error: io::Error) -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit() writes to a valid rlimit structure.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(read_dir_error);
+    }
+    // Avoid unbounded scans if RLIMIT_NOFILE is RLIM_INFINITY or very large.
+    let max = limit.rlim_cur.min(1 << 20) as RawFd;
+    for fd in FIRST_INHERITED_FD..max {
+        match set_cloexec(fd) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EBADF) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl() only reads or updates the flags of the given descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: F_SETFD expects an integer flag set as the third argument.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod inherited_fd_tests {
+    use super::*;
+
+    fn fd_flags(fd: RawFd) -> i32 {
+        // SAFETY: F_GETFD only reads the descriptor flags.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) }
+    }
+
+    /// Creates a pipe without close-on-exec, applies `mark`, and checks both
+    /// ends.  Returns the standard-stream flags observed before `mark` and
+    /// after it.
+    fn check_pipe(mark: impl FnOnce() -> io::Result<()>) -> ([i32; 3], [i32; 3]) {
+        let mut fds = [0; 2];
+        // SAFETY: pipe() initializes both entries on success.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the pipe returned two valid, uniquely owned descriptors.
+        let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: idem.
+        let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        // Models descriptors inherited from a parent: not close-on-exec.
+        for fd in [&read_end, &write_end] {
+            let flags = fd_flags(fd.as_raw_fd());
+            assert!(flags >= 0);
+            // SAFETY: F_SETFD only updates the descriptor flags.
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+                0
+            );
+        }
+
+        // Standard streams must not be modified.
+        let std_flags = [fd_flags(0), fd_flags(1), fd_flags(2)];
+
+        mark().unwrap();
+
+        for fd in [&read_end, &write_end] {
+            let flags = fd_flags(fd.as_raw_fd());
+            assert!(flags >= 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+        (std_flags, [fd_flags(0), fd_flags(1), fd_flags(2)])
+    }
+
+    #[test]
+    fn close_inherited_fds_sets_close_on_exec() {
+        let (before, after) = check_pipe(close_inherited_fds);
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn proc_fallback_sets_close_on_exec() {
+        let (before, after) = check_pipe(mark_proc_fds_cloexec);
+        assert_eq!(before, after);
+    }
 }

@@ -71,7 +71,15 @@ where
 /// Enforcement status of a ruleset.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RulesetStatus {
-    /// All requested restrictions are enforced.
+    /// All requested path-based restrictions are enforced.
+    ///
+    /// Landlock does not revoke file descriptors opened before
+    /// [`RulesetCreated::restrict_self()`] and does not restrict operations
+    /// performed directly on such descriptors.  If the process executes
+    /// another program, mark those descriptors close-on-exec first (see
+    /// [`close_inherited_fds()`](crate::close_inherited_fds())) so that the
+    /// executed program cannot use a pre-existing handle to bypass the path
+    /// restrictions reported here.
     FullyEnforced,
     /// Some requested restrictions are enforced,
     /// following a best-effort approach.
@@ -95,6 +103,13 @@ impl From<CompatState> for RulesetStatus {
 // result of a Landlock ruleset enforcement.
 /// Status of a [`RulesetCreated`]
 /// after calling [`restrict_self()`](RulesetCreated::restrict_self).
+///
+/// # Note
+///
+/// The reported status describes path-based accesses.  Handles opened before
+/// the restriction are not revoked by Landlock; use
+/// [`close_inherited_fds()`](crate::close_inherited_fds()) before executing a
+/// program that must not inherit them.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RestrictionStatus {
@@ -315,7 +330,7 @@ fn quiet_rule_uses_effective_mask() {
     // Models a future access right that degrades away on an ABI-v10 kernel,
     // which still supports quiet rules.  The unknown bit stands in for a
     // future enum variant while bypassing today's public compatibility check.
-    let future_fs = unsafe { BitFlags::<AccessFs>::from_bits_unchecked(1 << 63) };
+    let future_fs = unsafe { BitFlags::<AccessFs>::from_bits_unchecked(1u64 << 63) };
     let mut ruleset = Ruleset::from(ABI::V10);
     ruleset.fs.access = future_fs;
     ruleset.fs.quiet = future_fs;
@@ -328,7 +343,7 @@ fn quiet_rule_uses_effective_mask() {
         .unwrap();
     assert_eq!(ruleset_created.compat.state, CompatState::Partial);
 
-    let future_net = unsafe { BitFlags::<AccessNet>::from_bits_unchecked(1 << 63) };
+    let future_net = unsafe { BitFlags::<AccessNet>::from_bits_unchecked(1u64 << 63) };
     let mut ruleset = Ruleset::from(ABI::V10);
     ruleset.net.access = future_net;
     ruleset.net.quiet = future_net;
@@ -1324,6 +1339,10 @@ impl RulesetCreated {
     /// (see [`RulesetCreated::set_compatibility()`] and [`CompatLevel::BestEffort`]).
     /// Call `prctl(2)` with the `PR_SET_NO_NEW_PRIVS`
     /// according to the ruleset configuration.
+    ///
+    /// Landlock does not revoke file descriptors opened before this call.
+    /// Call [`close_inherited_fds()`](crate::close_inherited_fds()) before
+    /// executing a program that must not be able to use such handles.
     ///
     /// On error, returns a wrapped [`RestrictSelfError`].
     pub fn restrict_self(mut self) -> Result<RestrictionStatus, RulesetError> {
